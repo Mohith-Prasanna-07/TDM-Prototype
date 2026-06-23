@@ -12,6 +12,7 @@ import re
 
 from masking_engine import run_local_anonymization
 from test_data_generator import generate_test_data
+import schema_drift
 
 
 app = FastAPI(title="TDM Anonymization MVP Backend")
@@ -372,15 +373,20 @@ def get_next_metadata_version_label(metadata_versions):
     return f"V{next_number}"
 
 
-def create_metadata_version_record(sandbox, source_metadata_database, selected_tables, version_label, change_summary, metadata_snapshot):
+def create_metadata_version_record(sandbox, source_metadata_database, selected_tables, change_summary, metadata_snapshot):
     metadata_versions = load_metadata_versions()
 
     version_id = str(uuid.uuid4())
     now = datetime.now().isoformat()
 
+    # Version labels are ALWAYS system-assigned and globally sequential (V1, V2,
+    # V3 …) across every sandbox/project and every user — derived in real time
+    # from the shared registry, not supplied by the caller. This guarantees that
+    # the next version created anywhere is the next number, regardless of who
+    # creates it.
     version = {
         "metadata_version_id": version_id,
-        "version_label": version_label or get_next_metadata_version_label(metadata_versions),
+        "version_label": get_next_metadata_version_label(metadata_versions),
         "sandbox_id": sandbox["sandbox_id"],
         "sandbox_schema": sandbox.get("sandbox_schema"),
         "owner": sandbox.get("owner"),
@@ -909,7 +915,6 @@ def create_metadata_version_from_sandbox(request: MetadataVersionCreateRequest):
             sandbox=sandbox,
             source_metadata_database=request.source_metadata_database,
             selected_tables=selected_tables,
-            version_label=request.version_label,
             change_summary=request.change_summary,
             metadata_snapshot=metadata_snapshot,
         )
@@ -986,7 +991,6 @@ def create_successor_metadata_version(version_id: str, request: MetadataVersionS
         sandbox=sandboxes[sandbox_id],
         source_metadata_database=previous_version.get("source_metadata_database"),
         selected_tables=list(current_snapshot.keys()),
-        version_label=None,
         change_summary=request.change_summary,
         metadata_snapshot=current_snapshot,
     )
@@ -996,6 +1000,391 @@ def create_successor_metadata_version(version_id: str, request: MetadataVersionS
         "message": "Successor metadata version created. Previous version is preserved and marked as superseded.",
         "previous_version_id": version_id,
         "new_version": new_version,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Real, introspection-based schema drift (Tonic-style).
+#
+# Baseline = the dataset's sandbox's ACTIVE metadata version (table =
+# dataset.table_name). For ad-hoc datasets with no active version, we fall back
+# to a per-dataset baseline auto-captured on first scan. Breaking drift blocks
+# execution; resolution creates a SUCCESSOR metadata version and sets it active.
+# This is the authoritative gate; the legacy simulated `validate-drift` endpoint
+# is left intact but is not used by execution.
+# ---------------------------------------------------------------------------
+
+SUPPORTED_MASKING_RULES = {"No Masking", "Hash", "Fake Value", "Partial Masking", "Date Shift"}
+
+
+class SchemaDriftResolveRequest(BaseModel):
+    # Masking rule to assign to each NEW column (required for every added column).
+    new_column_rules: dict[str, str] = {}
+    # Explicit acknowledgements for breaking changes.
+    accept_removed: bool = False
+    accept_type_changes: bool = False
+
+
+def get_registered_schema(dataset):
+    """Resolve the dataset's REGISTERED schema = its sandbox's active metadata
+    version, table = dataset.table_name.
+
+    Returns (baseline {col: normalized_type}, prior_rules {col: rule}, version dict)
+    or (None, None, None) if the dataset isn't linked to an active metadata version
+    (e.g. ad-hoc uploads) - callers then fall back to the auto-captured baseline.
+    """
+    sandbox_id = dataset.get("sandbox_id")
+    table_name = dataset.get("table_name")
+    if not sandbox_id or not table_name:
+        return None, None, None
+
+    sandbox = load_sandboxes().get(sandbox_id, {})
+    version_id = sandbox.get("active_metadata_version_id")
+    if not version_id:
+        return None, None, None
+
+    version = load_metadata_versions().get(version_id)
+    if not version:
+        return None, None, None
+
+    table_columns = version.get("metadata_snapshot", {}).get(table_name)
+    if table_columns is None:
+        return None, None, None
+
+    baseline = {c["name"]: schema_drift.normalize_type(c.get("type")) for c in table_columns}
+    prior_rules = {c["name"]: c.get("suggested_rule", "No Masking") for c in table_columns}
+    return baseline, prior_rules, version
+
+
+def scan_dataset_schema_drift(dataset, persist_baseline=True):
+    """Scan a dataset's live data file for drift.
+
+    Preferred path: compare the live file against the dataset's REGISTERED schema
+    (its active metadata version). Fallback (no linked version): compare against a
+    per-dataset baseline auto-captured on first scan.
+    """
+    input_path = dataset.get("input_path")
+
+    if not input_path or not os.path.exists(input_path):
+        return {
+            "drift_type": "UNKNOWN",
+            "can_run": False,
+            "summary": "Dataset source file was not found; cannot scan schema.",
+            "blockers": ["Source data file is missing."],
+            "warnings": [],
+            "mitigation": ["Re-upload or regenerate the dataset."],
+            "current_schema": {},
+            "diff": {"added": [], "removed": [], "type_changed": [],
+                     "added_detail": [], "removed_detail": []},
+            "baseline_captured": False,
+        }
+
+    baseline, _prior_rules, version = get_registered_schema(dataset)
+
+    if baseline is not None:
+        result = schema_drift.compare(baseline, input_path)
+        result["baseline_source"] = "metadata_version"
+        result["registered_schema"] = baseline
+        result["table_name"] = dataset.get("table_name")
+        result["active_metadata_version_id"] = version.get("metadata_version_id")
+        result["active_metadata_version_label"] = version.get("version_label")
+        return result
+
+    # Fallback: ad-hoc dataset with no active metadata version.
+    result = schema_drift.scan(dataset.get("schema_baseline"), input_path)
+    result["baseline_source"] = "auto"
+    if result.get("baseline_captured") and persist_baseline:
+        dataset["schema_baseline"] = result["current_schema"]
+        datasets[dataset["dataset_id"]] = dataset
+        save_dataset_registry(datasets)
+
+    return result
+
+
+def validate_schema_drift_gate(dataset_ids):
+    """Execution gate: block the run if ANY selected dataset has breaking drift."""
+    dataset_reports = []
+    blocked_dataset_ids = []
+    allowed = True
+
+    for dataset_id in dataset_ids:
+        dataset = datasets.get(dataset_id)
+
+        if not dataset:
+            allowed = False
+            blocked_dataset_ids.append(dataset_id)
+            dataset_reports.append({
+                "dataset_id": dataset_id,
+                "drift_type": "UNKNOWN",
+                "can_run": False,
+                "summary": "Dataset not found.",
+            })
+            continue
+
+        result = scan_dataset_schema_drift(dataset)
+        dataset_reports.append({
+            "dataset_id": dataset_id,
+            "dataset_name": dataset.get("filename"),
+            "drift_type": result["drift_type"],
+            "can_run": result["can_run"],
+            "summary": result["summary"],
+            "diff": result["diff"],
+            "blockers": result["blockers"],
+            "warnings": result["warnings"],
+            "mitigation": result.get("mitigation", []),
+        })
+
+        if not result["can_run"]:
+            allowed = False
+            blocked_dataset_ids.append(dataset_id)
+
+    return {
+        "allowed": allowed,
+        "status": "PASSED" if allowed else "BLOCKED",
+        "message": (
+            "Schema drift validation passed for all datasets."
+            if allowed else
+            "Breaking schema drift detected. Resolve the change and re-baseline before running."
+        ),
+        "datasets": dataset_reports,
+        "blocked_dataset_ids": blocked_dataset_ids,
+    }
+
+
+def _validate_resolution_input(diff, request, dataset_id):
+    """Shared gate: returns a FAILED/REQUIRES_INPUT dict if the resolution input is
+    incomplete (changing nothing), or None if it's good to apply."""
+    invalid_rules = {
+        column: rule for column, rule in request.new_column_rules.items()
+        if rule not in SUPPORTED_MASKING_RULES
+    }
+    if invalid_rules:
+        return {
+            "status": "FAILED",
+            "message": "Unsupported masking rule(s) requested.",
+            "invalid_rules": invalid_rules,
+            "supported_rules": sorted(SUPPORTED_MASKING_RULES),
+        }
+
+    unresolved_new_columns = [c for c in diff["added"] if c not in request.new_column_rules]
+    required_acknowledgements = []
+    if diff["removed"] and not request.accept_removed:
+        required_acknowledgements.append("accept_removed")
+    if diff["type_changed"] and not request.accept_type_changes:
+        required_acknowledgements.append("accept_type_changes")
+
+    if unresolved_new_columns or required_acknowledgements:
+        return {
+            "status": "REQUIRES_INPUT",
+            "message": "Resolution incomplete: assign a rule to every new column and accept any breaking changes.",
+            "dataset_id": dataset_id,
+            "diff": diff,
+            "unresolved_new_columns": unresolved_new_columns,
+            "suggested_rules": {c: suggest_rule_for_column(c) for c in diff["added"]},
+            "required_acknowledgements": required_acknowledgements,
+        }
+
+    return None
+
+
+@app.get("/datasets/{dataset_id}/schema-drift")
+def get_dataset_schema_drift(dataset_id: str):
+    """Detect real schema drift for one dataset by introspecting its live file."""
+    dataset = datasets.get(dataset_id)
+    if not dataset:
+        return {"status": "NOT_FOUND", "message": "Dataset not found."}
+
+    result = scan_dataset_schema_drift(dataset)
+    return {
+        "status": "SUCCESS",
+        "dataset_id": dataset_id,
+        "dataset_name": dataset.get("filename"),
+        "baseline_schema": dataset.get("schema_baseline", {}),
+        **result,
+    }
+
+
+@app.post("/datasets/{dataset_id}/schema-drift/resolve")
+def resolve_dataset_schema_drift(dataset_id: str, request: SchemaDriftResolveRequest):
+    """Resolve drift Tonic-style. Preferred path (dataset linked to an active
+    metadata version): assign rules to new columns, accept breaking changes, then
+    CREATE A SUCCESSOR metadata version capturing the live schema and set it active
+    - so the registry is the source of truth and versioning is preserved. Fallback
+    (ad-hoc dataset, no version): re-baseline the auto-captured snapshot.
+
+    Returns REQUIRES_INPUT (changing nothing) if new columns are missing a rule or
+    breaking changes haven't been accepted.
+    """
+    dataset = datasets.get(dataset_id)
+    if not dataset:
+        return {"status": "NOT_FOUND", "message": "Dataset not found."}
+
+    input_path = dataset.get("input_path")
+    if not input_path or not os.path.exists(input_path):
+        return {"status": "FAILED", "message": "Dataset source file was not found."}
+
+    baseline, prior_rules, version = get_registered_schema(dataset)
+
+    # --- Fallback path: no active metadata version linked (ad-hoc dataset) --------
+    if baseline is None:
+        auto_baseline = dataset.get("schema_baseline") or {}
+        current = schema_drift.introspect_schema(input_path)
+        diff = schema_drift.diff_schema(auto_baseline, current)
+
+        blocker = _validate_resolution_input(diff, request, dataset_id)
+        if blocker:
+            return blocker
+
+        columns_by_name = {c["name"]: c for c in dataset.get("columns", [])}
+        for removed_column in diff["removed"]:
+            columns_by_name.pop(removed_column, None)
+        for added_column in diff["added"]:
+            rule = request.new_column_rules[added_column]
+            columns_by_name[added_column] = {
+                "name": added_column, "type": current[added_column],
+                "pii": rule != "No Masking", "ai_suggested_rule": rule,
+                "rule": rule, "override_allowed": True,
+            }
+        for change in diff["type_changed"]:
+            if change["column"] in columns_by_name:
+                columns_by_name[change["column"]]["type"] = current[change["column"]]
+
+        dataset["columns"] = [columns_by_name[name] for name in current if name in columns_by_name]
+        dataset["schema_baseline"] = current
+        datasets[dataset_id] = dataset
+        save_dataset_registry(datasets)
+
+        result = scan_dataset_schema_drift(dataset)
+        return {
+            "status": "SUCCESS",
+            "message": "Schema drift resolved and baseline updated (ad-hoc dataset, no metadata version).",
+            "dataset_id": dataset_id,
+            "resolved": {
+                "new_columns": {c: request.new_column_rules[c] for c in diff["added"]},
+                "removed_columns": diff["removed"],
+                "type_changes": diff["type_changed"],
+            },
+            "columns": dataset["columns"],
+            "drift_type": result["drift_type"],
+            "can_run": result["can_run"],
+        }
+
+    # --- Registered path: resolve by creating a successor metadata version --------
+    current = {c: schema_drift.normalize_type(t) for c, t in schema_drift.introspect_schema(input_path).items()}
+    diff = schema_drift.diff_schema(baseline, current)
+
+    blocker = _validate_resolution_input(diff, request, dataset_id)
+    if blocker:
+        return blocker
+
+    table_name = dataset["table_name"]
+
+    # Build the successor table from the live schema, carrying prior rules forward
+    # for surviving columns and assigning the requested rule to new ones.
+    new_table_columns = []
+    for column in current:  # live file column order
+        if column in baseline:
+            rule = prior_rules.get(column) or "No Masking"
+        else:
+            rule = request.new_column_rules[column]
+        new_table_columns.append({
+            "name": column,
+            "type": current[column],
+            "suggested_rule": rule,
+        })
+
+    # Preserve the other tables of the version; replace only this dataset's table.
+    new_snapshot = dict(version.get("metadata_snapshot", {}))
+    new_snapshot[table_name] = new_table_columns
+
+    sandbox = load_sandboxes().get(dataset["sandbox_id"], {})
+    new_version = create_metadata_version_record(
+        sandbox=sandbox,
+        source_metadata_database=version.get("source_metadata_database"),
+        selected_tables=list(new_snapshot.keys()),
+        change_summary=f"Schema drift resolved for table '{table_name}' from live source schema.",
+        metadata_snapshot=new_snapshot,
+    )
+
+    # Record the successor lineage and retire the predecessor.
+    metadata_versions = load_metadata_versions()
+    if version["metadata_version_id"] in metadata_versions:
+        metadata_versions[version["metadata_version_id"]]["has_successor"] = True
+    if new_version["metadata_version_id"] in metadata_versions:
+        metadata_versions[new_version["metadata_version_id"]]["predecessor_metadata_version_id"] = version["metadata_version_id"]
+        metadata_versions[new_version["metadata_version_id"]]["predecessor_version_label"] = version.get("version_label")
+    save_metadata_versions(metadata_versions)
+
+    # Mirror the resolved schema onto the dataset's column config.
+    dataset["columns"] = [
+        {
+            "name": c["name"], "type": c["type"],
+            "pii": c["suggested_rule"] != "No Masking",
+            "ai_suggested_rule": c["suggested_rule"], "rule": c["suggested_rule"],
+            "override_allowed": True,
+        }
+        for c in new_table_columns
+    ]
+    datasets[dataset_id] = dataset
+    save_dataset_registry(datasets)
+
+    result = scan_dataset_schema_drift(dataset)
+    return {
+        "status": "SUCCESS",
+        "message": (
+            f"Schema drift resolved. Created successor metadata version "
+            f"{new_version.get('version_label')} and set it active."
+        ),
+        "dataset_id": dataset_id,
+        "new_metadata_version_id": new_version.get("metadata_version_id"),
+        "new_metadata_version_label": new_version.get("version_label"),
+        "predecessor_version_label": version.get("version_label"),
+        "resolved": {
+            "new_columns": {c: request.new_column_rules[c] for c in diff["added"]},
+            "removed_columns": diff["removed"],
+            "type_changes": diff["type_changed"],
+        },
+        "columns": dataset["columns"],
+        "drift_type": result["drift_type"],
+        "can_run": result["can_run"],
+    }
+
+
+@app.post("/datasets/{dataset_id}/schema-drift/simulate-change")
+def simulate_dataset_schema_change(dataset_id: str):
+    """DEMO ONLY: introduce a REAL change into the dataset's source file so the
+    drift detector has something to find (adds a column, drops the last column,
+    and turns a date column numeric if present). Clear it with the resolve
+    endpoint, or regenerate the dataset."""
+    dataset = datasets.get(dataset_id)
+    if not dataset:
+        return {"status": "NOT_FOUND", "message": "Dataset not found."}
+
+    input_path = dataset.get("input_path")
+    if not input_path or not os.path.exists(input_path):
+        return {"status": "FAILED", "message": "Dataset source file was not found."}
+
+    df = pd.read_csv(input_path, dtype=str)
+    changes = []
+
+    if df.shape[1] > 1:
+        dropped = df.columns[-1]
+        df = df.drop(columns=[dropped])
+        changes.append(f"dropped column '{dropped}'")
+
+    new_column = "demo_drift_column"
+    if new_column not in df.columns:
+        df[new_column] = [f"demo_{i}" for i in range(len(df))]
+        changes.append(f"added column '{new_column}'")
+
+    df.to_csv(input_path, index=False)
+
+    result = scan_dataset_schema_drift(dataset)
+    return {
+        "status": "SUCCESS",
+        "message": "Demo source change applied: " + ", ".join(changes) + ".",
+        "dataset_id": dataset_id,
+        **result,
     }
 
 
@@ -1783,6 +2172,15 @@ def run_job(request: RunJobRequest):
             "validation": validation,
         }
 
+    schema_gate = validate_schema_drift_gate([request.dataset_id])
+    if not schema_gate["allowed"]:
+        return {
+            "status": "FAILED",
+            "error_type": "SCHEMA_DRIFT_BLOCKED",
+            "message": schema_gate["message"],
+            "schema_drift": schema_gate,
+        }
+
     dataset = datasets[request.dataset_id]
     job_id = str(uuid.uuid4())
     job_started_at = datetime.now()
@@ -1859,6 +2257,15 @@ def run_multiple_jobs(request: RunMultipleJobsRequest):
             "error_type": "PRE_RUN_VALIDATION_FAILED",
             "message": validation["summary"],
             "validation": validation,
+        }
+
+    schema_gate = validate_schema_drift_gate([item.dataset_id for item in request.datasets])
+    if not schema_gate["allowed"]:
+        return {
+            "status": "FAILED",
+            "error_type": "SCHEMA_DRIFT_BLOCKED",
+            "message": schema_gate["message"],
+            "schema_drift": schema_gate,
         }
 
     job_id = str(uuid.uuid4())

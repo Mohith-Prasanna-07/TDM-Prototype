@@ -4,14 +4,10 @@ import { useAuth } from '../../context/AuthContext';
 import {
   LayoutDashboard, Shield, Upload, Network, Tag,
   ChevronLeft, ChevronRight, LogOut, Briefcase,
-  Lock, Play, List, Eye, Clock, CreditCard, Users, History
+  Play, List, Eye, Clock, CreditCard, Users, History
 } from 'lucide-react';
 
 import { blueprintWorkspaces } from '../../lib/constants';
-
-function wsSlug(name) {
-  return name.toLowerCase().replace(/\s+/g, '-');
-}
 
 const WORKSPACES = blueprintWorkspaces.map((ws, i) => ({
   id: `ws-${i}`,
@@ -21,7 +17,7 @@ const WORKSPACES = blueprintWorkspaces.map((ws, i) => ({
 
 export default function AdminLayout() {
   const [collapsed, setCollapsed] = useState(false);
-  const [activeWorkspace, setActiveWorkspace] = useState(WORKSPACES[0]);
+  const activeWorkspace = WORKSPACES[0];
   const { currentUser, logout } = useAuth();
   const navigate = useNavigate();
 
@@ -44,7 +40,7 @@ export default function AdminLayout() {
       label: 'Configure',
       items: [
         { to: '/admin/source-connections', icon: Network, label: 'Source Connections' },
-        { to: '/admin/data-classification', icon: Tag, label: 'Data Classification' },
+        { to: '/admin/data-classification', icon: Tag, label: 'Data Assets' },
         { to: '/admin/masking-rules', icon: Shield, label: 'Masking Rules' },
       ],
     },
@@ -61,7 +57,6 @@ export default function AdminLayout() {
       label: 'Org Settings',
       items: [
         { to: '/admin/org/members', icon: Users, label: 'Members' },
-        { to: '/admin/org/locked-rules', icon: Lock, label: 'Locked Rules' },
         { to: '/admin/org/billing', icon: CreditCard, label: 'Billing' },
       ],
     },
@@ -87,42 +82,6 @@ export default function AdminLayout() {
             {collapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
           </button>
         </div>
-
-        {/* Workspace List */}
-        {!collapsed && (
-          <div className="p-3 border-b border-gray-100">
-            <p className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">
-              Workspaces
-            </p>
-            {WORKSPACES.map((ws) => (
-              <button
-                key={ws.id}
-                onClick={() => { setActiveWorkspace(ws); navigate(`/admin/workspaces/${wsSlug(ws.name)}`); }}
-                className={`w-full text-left px-3 py-2 rounded-lg text-sm mb-1 transition-colors ${
-                  activeWorkspace.id === ws.id
-                    ? 'bg-indigo-50 text-indigo-700 font-medium'
-                    : 'text-gray-600 hover:bg-gray-50'
-                }`}
-              >
-                <span>{ws.name}</span>
-                <span
-                  className={`ml-2 text-xs px-1.5 py-0.5 rounded ${
-                    ws.environment === 'PROD'
-                      ? 'bg-red-100 text-red-600'
-                      : ws.environment === 'UAT'
-                      ? 'bg-yellow-100 text-yellow-600'
-                      : 'bg-green-100 text-green-600'
-                  }`}
-                >
-                  {ws.environment}
-                </span>
-              </button>
-            ))}
-            <button className="w-full text-left px-3 py-2 rounded-lg text-sm text-indigo-500 hover:bg-indigo-50 font-medium">
-              + New Workspace
-            </button>
-          </div>
-        )}
 
         {/* Nav */}
         <nav className="flex-1 overflow-y-auto p-3 space-y-4">

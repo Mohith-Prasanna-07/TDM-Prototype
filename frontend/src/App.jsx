@@ -101,7 +101,6 @@ function AppRoutes() {
           <Route path="workspaces/:wsId/jobs" element={<WorkspaceDetailPage />} />
           <Route path="workspaces/:wsId/job-history" element={<WorkspaceDetailPage />} />
           <Route path="org/members" element={<PlaceholderPage title="Members & Roles" description="Manage organization members and role assignments." />} />
-          <Route path="org/locked-rules" element={<MaskingRulesPage />} />
           <Route path="org/billing" element={<PlaceholderPage title="Billing & Usage" description="View usage metrics and billing details." />} />
           <Route path="help" element={<PlaceholderPage title="Documentation" description="TDM platform documentation and usage guides." />} />
         </Route>

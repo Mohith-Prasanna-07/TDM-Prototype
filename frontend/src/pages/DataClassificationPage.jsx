@@ -60,7 +60,7 @@ export default function DataClassificationPage() {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Data Classification"
+        title="Data Assets"
         description="Review AI-assisted classification, masking rule suggestions, override eligibility, and assigned data tags."
         icon={Tags}
       />

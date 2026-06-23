@@ -16,6 +16,12 @@ backend/data/masked_output.csv
 backend/data/uploads/
 backend/data/outputs/
 backend/data/generated/
+backend/data/datasets_registry.json
+backend/data/sandboxes/
+backend/data/metadata_versions/
+
+# Local editor / tooling state
+.claude/
 
 # Cache files
 .pytest_cache/

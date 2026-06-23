@@ -1,11 +1,27 @@
 import { useEffect, useState } from 'react';
 import axios from 'axios';
-import { History, Briefcase, Database } from 'lucide-react';
+import { History, Briefcase, Database, AlertTriangle } from 'lucide-react';
 import { Card, CardContent } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
 import { MetricCard } from '../components/ui/MetricCard';
 import { PageHeader } from '../components/ui/PageHeader';
 import { API_BASE_URL } from '../lib/constants';
+
+const SCHEMA_DRIFT_RULES = ['No Masking', 'Hash', 'Fake Value', 'Partial Masking', 'Date Shift'];
+
+const driftBadgeClass = (drift) => {
+  if (drift === 'BREAKING_DRIFT') return 'bg-rose-50 text-rose-700';
+  if (drift === 'ADDITIVE_DRIFT') return 'bg-amber-50 text-amber-700';
+  if (drift === 'NO_DRIFT') return 'bg-emerald-50 text-emerald-700';
+  return 'bg-slate-100 text-slate-600';
+};
+
+const driftLabel = (drift) => {
+  if (drift === 'BREAKING_DRIFT') return 'Breaking Drift';
+  if (drift === 'ADDITIVE_DRIFT') return 'Additive Drift';
+  if (drift === 'NO_DRIFT') return 'No Drift';
+  return drift || 'Unknown';
+};
 
 export default function MetadataVersionsPage() {
   const [sandboxes, setSandboxes] = useState([]);
@@ -14,7 +30,6 @@ export default function MetadataVersionsPage() {
   const [selectedSandboxId, setSelectedSandboxId] = useState('');
   const [sourceMetadataDatabase, setSourceMetadataDatabase] = useState('healthcare_catalog.patient_schema');
   const [selectedTablesText, setSelectedTablesText] = useState('');
-  const [versionLabel, setVersionLabel] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
@@ -23,6 +38,16 @@ export default function MetadataVersionsPage() {
   const [validationResult, setValidationResult] = useState(null);
   const [validating, setValidating] = useState(false);
   const [successorCreating, setSuccessorCreating] = useState(false);
+
+  // --- Live (introspection-based) schema drift -----------------------------
+  const [driftDatasets, setDriftDatasets] = useState([]);
+  const [driftSelectedId, setDriftSelectedId] = useState('');
+  const [liveDrift, setLiveDrift] = useState(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+  const [liveMessage, setLiveMessage] = useState(null);
+  const [newColumnRules, setNewColumnRules] = useState({});
+  const [acceptRemoved, setAcceptRemoved] = useState(false);
+  const [acceptTypeChanges, setAcceptTypeChanges] = useState(false);
 
   const selectedSandbox = sandboxes.find((sandbox) => sandbox.sandbox_id === selectedSandboxId);
 
@@ -90,7 +115,6 @@ export default function MetadataVersionsPage() {
         sandbox_id: selectedSandboxId,
         source_metadata_database: sourceMetadataDatabase,
         selected_tables: selectedTables,
-        version_label: versionLabel.trim() || null,
         change_summary: 'Project-specific source metadata snapshot created from sandbox.',
       });
 
@@ -98,7 +122,6 @@ export default function MetadataVersionsPage() {
         setMessage(
           `Created metadata ${response.data.version.version_label} for ${response.data.version.project_id} and linked it to ${response.data.version.sandbox_schema}.`
         );
-        setVersionLabel('');
         setValidationVersionId(response.data.version.metadata_version_id);
         await fetchMetadataWorkspace();
       } else {
@@ -172,6 +195,118 @@ export default function MetadataVersionsPage() {
     }
   };
 
+  const fetchDriftDatasets = async () => {
+    try {
+      const response = await axios.get(`${API_BASE_URL}/datasets`);
+      const list = response.data.datasets || [];
+      setDriftDatasets(list);
+      if (!driftSelectedId && list.length) setDriftSelectedId(list[0].dataset_id);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  useEffect(() => {
+    fetchDriftDatasets();
+  }, []);
+
+  const initResolution = (result) => {
+    const added = result?.diff?.added || [];
+    const suggested = result?.suggested_rules || {};
+    const rules = {};
+    added.forEach((col) => {
+      rules[col] = suggested[col] || 'No Masking';
+    });
+    setNewColumnRules(rules);
+    setAcceptRemoved(false);
+    setAcceptTypeChanges(false);
+  };
+
+  const scanDrift = async (id) => {
+    const datasetId = id || driftSelectedId;
+    if (!datasetId) return;
+    setLiveLoading(true);
+    setLiveMessage(null);
+    try {
+      const response = await axios.get(`${API_BASE_URL}/datasets/${datasetId}/schema-drift`);
+      setLiveDrift(response.data);
+      initResolution(response.data);
+    } catch (err) {
+      console.error(err);
+      setLiveMessage({ type: 'error', text: 'Scan failed.' });
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  const simulateDrift = async () => {
+    if (!driftSelectedId) return;
+    setLiveLoading(true);
+    setLiveMessage(null);
+    try {
+      const response = await axios.post(`${API_BASE_URL}/datasets/${driftSelectedId}/schema-drift/simulate-change`);
+      setLiveDrift(response.data);
+      initResolution(response.data);
+      setLiveMessage({ type: 'info', text: response.data.message });
+    } catch (err) {
+      console.error(err);
+      setLiveMessage({ type: 'error', text: 'Simulate failed.' });
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  const resolveDrift = async () => {
+    if (!driftSelectedId) return;
+    setLiveLoading(true);
+    setLiveMessage(null);
+    try {
+      const response = await axios.post(`${API_BASE_URL}/datasets/${driftSelectedId}/schema-drift/resolve`, {
+        new_column_rules: newColumnRules,
+        accept_removed: acceptRemoved,
+        accept_type_changes: acceptTypeChanges,
+      });
+      if (response.data.status === 'SUCCESS') {
+        setLiveMessage({ type: 'success', text: response.data.message });
+        await scanDrift(driftSelectedId);
+        await fetchMetadataWorkspace();
+      } else if (response.data.status === 'REQUIRES_INPUT') {
+        setLiveMessage({ type: 'warn', text: response.data.message });
+        setLiveDrift((prev) => ({ ...(prev || {}), ...response.data }));
+        initResolution(response.data);
+      } else {
+        setLiveMessage({ type: 'error', text: response.data.message || 'Resolve failed.' });
+      }
+    } catch (err) {
+      console.error(err);
+      setLiveMessage({ type: 'error', text: 'Resolve failed.' });
+    } finally {
+      setLiveLoading(false);
+    }
+  };
+
+  const liveDiff = liveDrift?.diff || { added: [], removed: [], type_changed: [] };
+  const hasLiveDrift = Boolean(liveDrift && liveDrift.drift_type && liveDrift.drift_type !== 'NO_DRIFT');
+  const liveBaselineSchema = liveDrift?.registered_schema || liveDrift?.baseline_schema || {};
+  const liveActiveVersion = liveDrift?.active_metadata_version_label;
+
+  const liveMessageStyles = {
+    success: 'border-emerald-100 bg-emerald-50 text-emerald-700',
+    warn: 'border-amber-100 bg-amber-50 text-amber-700',
+    error: 'border-rose-100 bg-rose-50 text-rose-700',
+    info: 'border-slate-200 bg-slate-50 text-slate-700',
+  };
+
+  // Preview of the next system-assigned label. Labels are globally sequential
+  // (V1, V2, V3 …) and the backend is authoritative; this mirrors that logic so
+  // the user sees the next number that will be assigned on create.
+  const nextVersionLabel = `V${
+    versions.reduce((max, version) => {
+      const num = parseInt(String(version.version_label || '').replace(/[^0-9]/g, ''), 10);
+      return Number.isNaN(num) ? max : Math.max(max, num);
+    }, 0) + 1
+  }`;
+
   const activeVersions = versions.filter((version) => version.status === 'ACTIVE').length;
   const totalProjects = new Set(versions.map((version) => version.project_id).filter(Boolean)).size;
   const totalColumns = versions.reduce((sum, version) => sum + (version.column_count || 0), 0);
@@ -243,12 +378,13 @@ export default function MetadataVersionsPage() {
 
             <div>
               <label className="mb-1 block text-[11px] font-medium text-slate-600">Version Label</label>
-              <input
-                value={versionLabel}
-                onChange={(event) => setVersionLabel(event.target.value)}
-                placeholder="Auto, e.g. V1"
-                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[13px] outline-none"
-              />
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                <span className="text-[13px] font-semibold text-slate-900">{nextVersionLabel}</span>
+                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
+                  Auto
+                </span>
+              </div>
+              <p className="mt-1 text-[10px] text-slate-400">Assigned automatically, in sequence across all projects.</p>
             </div>
 
             <div className="flex items-end">
@@ -425,6 +561,203 @@ export default function MetadataVersionsPage() {
                     ))}
                   </tbody>
                 </table>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card className="rounded-3xl shadow-sm">
+        <CardContent className="p-6">
+          <div className="mb-5 flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+            <div>
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="h-5 w-5 text-slate-700" />
+                <h2 className="text-base font-semibold text-slate-900">Live Schema Drift</h2>
+              </div>
+              <p className="mt-1 max-w-4xl text-[13px] text-slate-500">
+                Introspect a dataset&apos;s live source file and compare it against its registered schema (the sandbox&apos;s active metadata version). Resolving drift creates a successor metadata version and sets it active. Breaking drift blocks job execution until resolved.
+              </p>
+            </div>
+            <span className="rounded-full bg-indigo-50 px-3 py-1 text-[11px] font-medium text-indigo-700">
+              Value-Based Introspection
+            </span>
+          </div>
+
+          <div className="grid gap-4 lg:grid-cols-3">
+            <div className="lg:col-span-1">
+              <label className="mb-1 block text-[11px] font-medium text-slate-600">Dataset</label>
+              <select
+                value={driftSelectedId}
+                onChange={(event) => {
+                  setDriftSelectedId(event.target.value);
+                  setLiveDrift(null);
+                  setLiveMessage(null);
+                }}
+                className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-[13px] outline-none"
+              >
+                <option value="">Select a dataset…</option>
+                {driftDatasets.map((dataset) => (
+                  <option key={dataset.dataset_id} value={dataset.dataset_id}>
+                    {dataset.filename}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex flex-wrap items-end gap-2 lg:col-span-2">
+              <Button onClick={() => scanDrift()} disabled={!driftSelectedId || liveLoading} className="rounded-xl">
+                {liveLoading ? 'Working…' : 'Scan for drift'}
+              </Button>
+              <Button variant="outline" onClick={simulateDrift} disabled={!driftSelectedId || liveLoading} className="rounded-xl">
+                Simulate source change (demo)
+              </Button>
+              <Button variant="outline" onClick={fetchDriftDatasets} disabled={liveLoading} className="rounded-xl">
+                Refresh
+              </Button>
+            </div>
+          </div>
+          <p className="mt-3 text-[11px] text-slate-400">
+            “Simulate source change” really edits this dataset&apos;s source file (adds and drops a column) so the detector has drift to find — for demoing the loop. Resolve it below, or regenerate the dataset.
+          </p>
+
+          {liveMessage && (
+            <div className={`mt-4 rounded-xl border px-4 py-3 text-[13px] ${liveMessageStyles[liveMessage.type] || liveMessageStyles.info}`}>
+              {liveMessage.text}
+            </div>
+          )}
+
+          {liveDrift && (
+            <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-4">
+              <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
+                <div>
+                  <p className="text-[13px] font-semibold text-slate-900">Drift Status</p>
+                  <p className="mt-1 text-[13px] text-slate-600">{liveDrift.summary}</p>
+                </div>
+                <span className={`w-fit rounded-full px-3 py-1 text-[11px] font-medium ${driftBadgeClass(liveDrift.drift_type)}`}>
+                  {driftLabel(liveDrift.drift_type)}
+                </span>
+              </div>
+
+              <div className="mt-4 flex flex-wrap gap-2">
+                {liveActiveVersion && (
+                  <span className="rounded-full bg-indigo-50 px-3 py-1 text-[11px] font-medium text-indigo-700">
+                    Registered schema: {liveActiveVersion}
+                  </span>
+                )}
+                <span className="rounded-full bg-slate-100 px-3 py-1 text-[11px] font-medium text-slate-600">
+                  Baseline columns: {Object.keys(liveBaselineSchema).length}
+                </span>
+                <span className={`rounded-full px-3 py-1 text-[11px] font-medium ${liveDrift.can_run ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}`}>
+                  {liveDrift.can_run ? 'Run allowed' : 'Run blocked'}
+                </span>
+              </div>
+
+              <div className="mt-4 grid gap-3 md:grid-cols-3">
+                <div className="rounded-xl bg-white p-4">
+                  <p className="text-[12px] font-semibold text-emerald-700">Added ({liveDiff.added.length})</p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    {liveDiff.added.length === 0 && <span className="text-[12px] text-slate-400">None</span>}
+                    {(liveDiff.added_detail || liveDiff.added.map((c) => ({ column: c, type: '' }))).map((c) => (
+                      <span key={c.column} className="text-[12px] text-slate-700">
+                        {c.column} {c.type ? `(${c.type})` : ''}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-white p-4">
+                  <p className="text-[12px] font-semibold text-rose-700">Removed ({liveDiff.removed.length})</p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    {liveDiff.removed.length === 0 && <span className="text-[12px] text-slate-400">None</span>}
+                    {liveDiff.removed.map((c) => (
+                      <span key={c} className="text-[12px] text-slate-700">{c}</span>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-white p-4">
+                  <p className="text-[12px] font-semibold text-amber-700">Type changed ({liveDiff.type_changed.length})</p>
+                  <div className="mt-2 flex flex-col gap-1">
+                    {liveDiff.type_changed.length === 0 && <span className="text-[12px] text-slate-400">None</span>}
+                    {liveDiff.type_changed.map((c) => (
+                      <span key={c.column} className="text-[12px] text-slate-700">
+                        {c.column}: {c.from} → {c.to}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {(liveDrift.blockers || []).length > 0 && (
+                <div className="mt-4 rounded-xl bg-rose-50 p-3">
+                  {liveDrift.blockers.map((blocker, index) => (
+                    <p key={index} className="text-[12px] text-rose-700">• {blocker}</p>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {hasLiveDrift && (
+            <div className="mt-4 rounded-2xl border border-slate-200 p-4">
+              <p className="text-[13px] font-semibold text-slate-900">Resolve Drift</p>
+              <p className="mt-1 text-[13px] text-slate-500">
+                Assign a masking rule to each new column and accept any breaking changes, then re-baseline.
+              </p>
+
+              {liveDiff.added.length > 0 && (
+                <div className="mt-4">
+                  <p className="text-[12px] font-medium text-slate-600">New columns — assign a rule</p>
+                  <div className="mt-2 grid gap-2">
+                    {liveDiff.added.map((col) => (
+                      <div key={col} className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-3">
+                        <span className="text-[13px] text-slate-800">{col}</span>
+                        <select
+                          value={newColumnRules[col] || 'No Masking'}
+                          onChange={(event) => setNewColumnRules((prev) => ({ ...prev, [col]: event.target.value }))}
+                          className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[13px] text-slate-900 outline-none"
+                        >
+                          {SCHEMA_DRIFT_RULES.map((rule) => (
+                            <option key={rule} value={rule}>{rule}</option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {liveDiff.removed.length > 0 && (
+                <label className="mt-4 flex items-start gap-2 rounded-xl border border-slate-200 p-3">
+                  <input
+                    type="checkbox"
+                    checked={acceptRemoved}
+                    onChange={(event) => setAcceptRemoved(event.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="text-[13px] text-slate-700">
+                    Accept removal of: <strong>{liveDiff.removed.join(', ')}</strong>
+                  </span>
+                </label>
+              )}
+
+              {liveDiff.type_changed.length > 0 && (
+                <label className="mt-3 flex items-start gap-2 rounded-xl border border-slate-200 p-3">
+                  <input
+                    type="checkbox"
+                    checked={acceptTypeChanges}
+                    onChange={(event) => setAcceptTypeChanges(event.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span className="text-[13px] text-slate-700">
+                    Accept type changes:{' '}
+                    <strong>{liveDiff.type_changed.map((c) => `${c.column} (${c.from}→${c.to})`).join(', ')}</strong>
+                  </span>
+                </label>
+              )}
+
+              <div className="mt-5">
+                <Button onClick={resolveDrift} disabled={liveLoading} className="rounded-xl bg-indigo-600 hover:bg-indigo-700">
+                  {liveLoading ? 'Working…' : 'Resolve & create successor version'}
+                </Button>
               </div>
             </div>
           )}
