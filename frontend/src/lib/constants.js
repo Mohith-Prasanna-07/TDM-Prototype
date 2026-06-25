@@ -23,7 +23,6 @@ export const WS_NAV = [
   { icon: Upload,          label: 'Data Inventory',  tab: 'data-inventory' },
   { icon: Tag,             label: 'Classification',  tab: 'data-classification' },
   { icon: Shield,          label: 'Masking Rules',   tab: 'masking-rules' },
-  { icon: Play,            label: 'Create Pipeline', tab: 'create-pipeline' },
   { icon: List,            label: 'Pipelines',       tab: 'pipelines' },
   { icon: Eye,             label: 'Masked Assets',   tab: 'masked-assets' },
   { icon: Clock,           label: 'Jobs',            tab: 'jobs' },
